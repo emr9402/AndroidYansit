@@ -4,14 +4,19 @@ import io
 import os
 import re
 import shutil
+import shlex
 import subprocess
+import sys
 import time
+from urllib.parse import quote
 import zipfile
 from datetime import datetime
 
 import requests
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+# PyInstaller --onefile'da __file__ geçici klasörde olur; exe'nin yanını kullan
+BASE_DIR = (os.path.dirname(sys.executable) if getattr(sys, "frozen", False)
+            else os.path.dirname(os.path.abspath(__file__)))
 TOOLS_DIR = os.path.join(BASE_DIR, "tools")
 IS_WIN = os.name == "nt"
 EXE = ".exe" if IS_WIN else ""
@@ -111,6 +116,30 @@ def parse_typing_state(dumpsys_out):
     return False
 
 
+DOWNLOAD_DIR = "/sdcard/Download/"
+
+
+def media_scan_cmd(filename):
+    """Samsung Galeri'de anında görünmesi için MEDIA_SCANNER_SCAN_FILE komutu.
+    Uzak kabuk ayrıştırdığı için URI yüzde-kodlanır ve tırnaklanır."""
+    uri = "file://" + DOWNLOAD_DIR + quote(filename)
+    return ["am", "broadcast", "-a",
+            "android.intent.action.MEDIA_SCANNER_SCAN_FILE", "-d",
+            shlex.quote(uri)]
+
+
+def decode_drop_path(raw):
+    """windnd'den gelen yolu (bytes ya da str) güvenle str'e çevirir."""
+    if isinstance(raw, str):
+        return raw
+    for enc in ("utf-8", "mbcs", "cp1254", "latin-1"):
+        try:
+            return raw.decode(enc)
+        except (UnicodeDecodeError, LookupError):
+            continue
+    return raw.decode("utf-8", "replace")
+
+
 def swipe_coords(w, h, direction, landscape=False, app_drawer=False):
     """Ekran boyutuna göre (x1, y1, x2, y2) parmak hareketi üretir.
 
@@ -183,7 +212,8 @@ class ADBManager:
                          uhid_mouse=False, fullscreen=False):
         cmd = [self.scrcpy]
         cmd += ["-d"] if usb_count <= 1 else ["-s", serial]
-        cmd += ["--window-title", WINDOW_TITLE]
+        cmd += ["--window-title", WINDOW_TITLE,
+                "--push-target=/sdcard/Download/"]
         if hw_keyboard:
             cmd.append("--keyboard=uhid")
         if uhid_mouse:
@@ -275,6 +305,23 @@ class ADBManager:
         x1, y1, x2, y2 = swipe_coords(w, h, direction, land, app_drawer)
         return self.run_adb("shell", "input", "swipe", str(x1), str(y1),
                             str(x2), str(y2), str(duration), serial=serial)
+
+    def send_file(self, serial, path):
+        """.apk ise kurar, değilse /sdcard/Download/'a gönderip galeriye tarat.
+        (başarılı mı, mesaj) döner."""
+        name = os.path.basename(path)
+        if not os.path.exists(path):
+            return False, f"Dosya bulunamadı: {name}"
+        if path.lower().endswith(".apk"):
+            code, out = self.install_apk(serial, path)
+            return code == 0 and "Success" in out, \
+                f"{name}: " + (out.splitlines()[-1] if out else "bitti")
+        code, out = self.run_adb("push", path, DOWNLOAD_DIR, serial=serial,
+                                 timeout=1800)
+        if code != 0:
+            return False, f"{name}: gönderilemedi ({out.splitlines()[-1] if out else ''})"
+        self.run_adb("shell", *media_scan_cmd(name), serial=serial, timeout=15)
+        return True, f"{name}: İndirilenler'e gönderildi."
 
     def install_apk(self, serial, path):
         return self.run_adb("install", "-r", path, serial=serial, timeout=300)

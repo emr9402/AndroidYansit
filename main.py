@@ -2,6 +2,7 @@
 import os
 import threading
 import webbrowser
+from tkinter import filedialog
 
 import customtkinter as ctk
 
@@ -10,7 +11,7 @@ import gestures
 import updater
 
 try:
-    from tkinterdnd2 import DND_FILES, TkinterDnD
+    import windnd  # Windows'ta sürükle-bırak
     HAS_DND = True
 except Exception:
     HAS_DND = False
@@ -26,12 +27,7 @@ BaseTk = ctk.CTk
 class App(BaseTk):
     def __init__(self):
         super().__init__()
-        if HAS_DND:
-            try:  # tkinterdnd2'yi CTk penceresine yükle
-                self.TkdndVersion = TkinterDnD._require(self)
-            except Exception:
-                pass
-        self.title(f"AndroidYansit v{updater.CURRENT_VERSION}")
+        self.title(f"AndroidYansit v{updater.APP_VERSION}")
         self.geometry("580x860")
         self.minsize(540, 600)
         self.configure(fg_color=BLACK)
@@ -50,6 +46,8 @@ class App(BaseTk):
         self.hooks = gestures.InputHooks(self.mgr, self._active_serial,
                                          lambda: self.opt, self.say)
         self.hooks.start()
+        self._transfer_lock = threading.Lock()
+        self.after(500, self._hook_drop)
         self.protocol("WM_DELETE_WINDOW", self.on_close)
         self.bg(self._startup)
 
@@ -74,11 +72,11 @@ class App(BaseTk):
                      font=ctk.CTkFont(size=26, weight="bold")
                      ).pack(pady=(16, 0))
 
-        self.update_bar = ctk.CTkFrame(self, fg_color="#14301a", corner_radius=10)
+        self.update_bar = ctk.CTkFrame(self, fg_color="#1b5e20", corner_radius=10)
         self.update_lbl = ctk.CTkLabel(self.update_bar, text="Güncelleme Mevcut")
         self.update_lbl.pack(side="left", padx=12, pady=6)
-        self.update_btn = ctk.CTkButton(self.update_bar, text="İndir", width=70,
-                                        fg_color="#2e7d32", hover_color="#388e3c")
+        self.update_btn = ctk.CTkButton(self.update_bar, text="Güncelle", width=90,
+                                        fg_color="#43a047", hover_color="#66bb6a")
         self.update_btn.pack(side="right", padx=8, pady=6)
 
         # alt sabit çubuk + kaydırılabilir gövde
@@ -160,20 +158,35 @@ class App(BaseTk):
             self.btn(r, t, lambda k=code: self.bg(self.key, k)
                      ).pack(side="left", expand=True, fill="x", padx=2)
 
-        c = self.card("GELİŞTİRİCİ")
+        c = self.card("DOSYA / APK")
         self.drop = ctk.CTkLabel(
-            c, text="APK dosyasını buraya sürükleyip bırakın" if HAS_DND
-            else "APK sürükle-bırak için tkinterdnd2 gerekli",
-            height=70, fg_color="#080808", corner_radius=10, text_color=MUTED)
+            c, text="⬇  Dosya / APK Sürükle veya Seç\n"
+            "(.apk kurulur, diğerleri İndirilenler'e gönderilir)" if HAS_DND
+            else "Sürükle-bırak için 'windnd' gerekli (Windows).\n"
+            "Yine de 'Dosya Gönder' ile seçebilirsiniz.",
+            height=90, fg_color="#080808", corner_radius=12, text_color="#b0b0b0",
+            border_width=2, border_color=ACCENT, justify="center")
         self.drop.pack(fill="x", padx=14, pady=3)
-        if HAS_DND:
-            try:
-                self.drop.drop_target_register(DND_FILES)
-                self.drop.dnd_bind("<<Drop>>", self.on_drop)
-            except Exception:
-                pass
+        self.drop.bind("<Button-1>", lambda e: self.pick_files())
+        self.btn(c, "Dosya Gönder", self.pick_files, ACCENT, ACCENT_H
+                 ).pack(fill="x", padx=14, pady=3)
         self.btn(c, "Ekran Görüntüsü Al", lambda: self.bg(self.shot)
                  ).pack(fill="x", padx=14, pady=(3, 12))
+
+        c = self.card("AYARLAR")
+        r = ctk.CTkFrame(c, fg_color="transparent")
+        r.pack(fill="x", padx=14, pady=(0, 4))
+        self.token_entry = ctk.CTkEntry(
+            r, placeholder_text="GitHub Token (opsiyonel, private repo için)",
+            show="•", height=38, fg_color="#111", border_color="#1f1f1f")
+        self.token_entry.pack(side="left", fill="x", expand=True)
+        tok = updater.get_token()
+        if tok:
+            self.token_entry.insert(0, tok)
+        self.btn(r, "Kaydet", self.save_token, width=80
+                 ).pack(side="left", padx=(8, 0))
+        ctk.CTkLabel(c, text=f"Sürüm {updater.APP_VERSION} · repo {updater.GITHUB_REPO}",
+                     text_color=MUTED).pack(anchor="w", padx=16, pady=(0, 10))
 
     # ---------- yardımcılar ----------
     def bg(self, fn, *a):
@@ -223,8 +236,11 @@ class App(BaseTk):
                 pass
 
     def show_update(self, info):
-        self.update_lbl.configure(text=f"Güncelleme Mevcut: {info['version']}")
-        self.update_btn.configure(command=lambda: webbrowser.open(info["url"]))
+        self.update_lbl.configure(
+            text=f"Yeni Sürüm Mevcut — {info['version']}",
+            font=ctk.CTkFont(weight="bold"))
+        self.update_btn.configure(
+            command=lambda: self.bg(self.do_update, info))
         self.update_bar.pack(fill="x", padx=16, pady=(6, 0), after=self.winfo_children()[0])
 
     def refresh(self, quiet=False):
@@ -284,18 +300,69 @@ class App(BaseTk):
         if s:
             self.mgr.keyevent(s, code)
 
-    def on_drop(self, event):
-        paths = self.tk.splitlist(event.data)
-        for p in paths:
-            if p.lower().endswith(".apk"):
-                self.bg(self.install, p)
+    # ---------- dosya aktarma ----------
+    def _hook_drop(self):
+        if not HAS_DND:
+            return
+        try:
+            windnd.hook_dropfiles(self, func=self.on_drop, force_unicode=True)
+        except TypeError:  # eski windnd: force_unicode yok, bytes gelir
+            windnd.hook_dropfiles(self, func=self.on_drop)
+        except Exception as e:
+            self.say(f"Sürükle-bırak etkinleştirilemedi: {e}")
 
-    def install(self, path):
+    def on_drop(self, files):
+        paths = [am.decode_drop_path(f) for f in files]
+        self.bg(self.transfer, paths)
+
+    def pick_files(self):
+        paths = filedialog.askopenfilenames(title="Gönderilecek dosya / APK seç")
+        if paths:
+            self.bg(self.transfer, list(paths))
+
+    def transfer(self, paths):
         s = self.serial()
-        if s:
-            self.say(f"Kuruluyor: {os.path.basename(path)}")
-            _, out = self.mgr.install_apk(s, path)
-            self.say(out.splitlines()[-1] if out else "Bitti")
+        if not s:
+            return
+        with self._transfer_lock:
+            n = len(paths)
+            for i, p in enumerate(paths, 1):
+                name = os.path.basename(p)
+                verb = "Kuruluyor" if p.lower().endswith(".apk") else "Gönderiliyor"
+                self.say(f"[{i}/{n}] {verb}: {name}")
+                try:
+                    ok, msg = self.mgr.send_file(s, p)
+                except Exception as e:
+                    ok, msg = False, f"{name}: hata {e}"
+                self.say(("✔ " if ok else "✖ ") + msg)
+
+    def save_token(self):
+        updater.set_token(self.token_entry.get())
+        self.say("Token kaydedildi. Güncelleme kontrol ediliyor...")
+        self.bg(self.check_update)
+
+    def check_update(self):
+        info = updater.check_for_update()
+        if info:
+            self.ui(self.show_update, info)
+        else:
+            self.say("Güncelleme yok (ya da erişilemedi).")
+
+    def do_update(self, info):
+        try:
+            self.say("Güncelleme indiriliyor...")
+            path = updater.download_update(
+                info, progress=lambda p: self.say(f"Güncelleme indiriliyor... %{p}"))
+            if updater.apply_update(path):
+                self.say("Yeniden başlatılıyor...")
+                self.ui(self.on_close)
+                import time; time.sleep(1.5)
+                os._exit(0)
+            else:
+                self.say(f"İndirildi: {path} (kaynaktan çalışırken otomatik "
+                         "değiştirme yok; exe sürümünde çalışır)")
+        except Exception as e:
+            self.say(f"Güncelleme hatası: {e}")
 
     def shot(self):
         s = self.serial()

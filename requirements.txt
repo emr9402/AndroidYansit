@@ -1,4 +1,4 @@
 customtkinter>=5.2.2
-tkinterdnd2>=0.3.0
+windnd>=1.0.7; sys_platform == "win32"
 requests>=2.31.0
 pynput>=1.7.6
