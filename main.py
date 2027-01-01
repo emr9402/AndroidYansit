@@ -35,7 +35,7 @@ class App(BaseTk):
         self.devices = []
         self._closing = False
         self.opt = {"full": False, "kb": True, "uhid_mouse": False,
-                    "smart_q": True, "swipe_mode": False}
+                    "smart_q": True, "swipe_mode": False, "max_size": 0}
         self.pin_value = ""
         self._build()
         for v in (self.var_full, self.var_kb, self.var_uhid_mouse,
@@ -43,6 +43,7 @@ class App(BaseTk):
             v.trace_add("write", self._sync_opts)
         self.pin.bind("<KeyRelease>", self._sync_opts)
         self._sync_opts()
+        self.monitor = (self.winfo_screenwidth(), self.winfo_screenheight())
         self.hooks = gestures.InputHooks(self.mgr, self._active_serial,
                                          lambda: self.opt, self.say)
         self.hooks.start()
@@ -119,6 +120,15 @@ class App(BaseTk):
                 ("Touchpad 2 parmak kaydırma -> dokunmatik swipe", self.var_swipe)):
             ctk.CTkSwitch(c, text=text, variable=var, progress_color=ACCENT
                           ).pack(anchor="w", padx=16, pady=3)
+        r = ctk.CTkFrame(c, fg_color="transparent")
+        r.pack(fill="x", padx=16, pady=(6, 2))
+        ctk.CTkLabel(r, text="Maksimum Çözünürlük (tablet için)", text_color=MUTED
+                     ).pack(side="left")
+        self.res_menu = ctk.CTkOptionMenu(
+            r, values=["Orijinal", "1920p", "1280p"], width=110, fg_color="#111",
+            button_color="#1c1c1c", button_hover_color="#262626",
+            dropdown_fg_color="#111", command=self._sync_opts)
+        self.res_menu.pack(side="right")
         r = ctk.CTkFrame(c, fg_color="transparent")
         r.pack(fill="x", padx=14, pady=(6, 4))
         self.btn(r, "Tam Ekran Aç/Kapat (Alt+F)", self.toggle_full
@@ -268,7 +278,8 @@ class App(BaseTk):
         o = self.opt
         self.mgr.start_scrcpy(
             s, len(self.devices), extra, hw_keyboard=o["kb"],
-            uhid_mouse=o["uhid_mouse"], fullscreen=o["full"])
+            uhid_mouse=o["uhid_mouse"], fullscreen=o["full"],
+            max_size=o["max_size"], monitor=self.monitor)
         self.say("Yansıtma başlatıldı (USB).")
 
     def unlock(self):
@@ -292,7 +303,9 @@ class App(BaseTk):
     def _sync_opts(self, *_):
         self.opt = {"full": self.var_full.get(), "kb": self.var_kb.get(),
                     "uhid_mouse": self.var_uhid_mouse.get(),
-                    "smart_q": self.var_q.get(), "swipe_mode": self.var_swipe.get()}
+                    "smart_q": self.var_q.get(), "swipe_mode": self.var_swipe.get(),
+                    "max_size": {"1920p": 1920, "1280p": 1280}.get(
+                        self.res_menu.get(), 0)}
         self.pin_value = self.pin.get()
 
     def key(self, code):

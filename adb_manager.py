@@ -140,17 +140,46 @@ def decode_drop_path(raw):
     return raw.decode("utf-8", "replace")
 
 
-def swipe_coords(w, h, direction, landscape=False, app_drawer=False):
-    """Ekran boyutuna göre (x1, y1, x2, y2) parmak hareketi üretir.
+def parse_wm_size(out):
+    """`wm size` çıktısından (w, h) - 'Override size' varsa o öncelikli.
+    Değer cihazın DOĞAL yönündedir (telefonda genelde dikey, tablette yatay)."""
+    over = re.search(r"Override size:\s*(\d+)x(\d+)", out)
+    phys = re.search(r"Physical size:\s*(\d+)x(\d+)", out)
+    m = over or phys or re.search(r"(\d+)x(\d+)", out)
+    return (int(m.group(1)), int(m.group(2))) if m else None
 
-    w, h dikey (portrait) fiziksel boyuttur; landscape ise yer değiştirir.
+
+def parse_rotation(*outputs):
+    """Ekran dönüşü 0..3 (1 ve 3 = doğal yönden 90° dönmüş).
+    dumpsys input (SurfaceOrientation) ya da dumpsys window çıktısından okur."""
+    for out in outputs:
+        m = re.search(r"SurfaceOrientation:\s*(\d)", out or "")
+        if m:
+            return int(m.group(1))
+        m = re.search(r"mCurrentRotation=(?:ROTATION_)?(\d+)", out or "")
+        if m:
+            v = int(m.group(1))
+            return v // 90 if v >= 90 else v
+    return 0
+
+
+def effective_size(w, h, rotation):
+    """Doğal boyutu anlık yöne göre uyarlar (1/3 dönüşte w<->h)."""
+    return (h, w) if rotation in (1, 3) else (w, h)
+
+
+def swipe_coords(w, h, direction, app_drawer=False, unlock=False):
+    """Anlık (yönü uyarlanmış) w, h'ye göre yüzdeli (x1, y1, x2, y2) üretir.
+
     direction: 'up' | 'down' | 'left' | 'right' (PARMAĞIN gittiği yön).
+    unlock=True: kilit ekranı için x=W*0.5, Y: H*0.85 -> H*0.25.
     """
-    if landscape:
-        w, h = h, w
     cx, cy = w // 2, h // 2
     if direction == "up":
-        a, b = (0.88, 0.30) if app_drawer else (0.75, 0.25)
+        if unlock:
+            a, b = 0.85, 0.25
+        else:
+            a, b = (0.88, 0.30) if app_drawer else (0.75, 0.25)
         return cx, int(h * a), cx, int(h * b)
     if direction == "down":
         return cx, int(h * 0.25), cx, int(h * 0.75)
@@ -161,13 +190,27 @@ def swipe_coords(w, h, direction, landscape=False, app_drawer=False):
     raise ValueError(direction)
 
 
+def fit_window(dev_w, dev_h, scr_w, scr_h, margin=0.9):
+    """Cihaz en-boy oranını koruyarak monitöre sığan pencere boyutu.
+    Görev çubuğu/başlık için ekranın %margin'ini kullanır."""
+    max_w, max_h = int(scr_w * margin), int(scr_h * margin)
+    scale = min(max_w / dev_w, max_h / dev_h, 1.0)
+    return max(200, int(dev_w * scale)), max(200, int(dev_h * scale))
+
+
+def device_label(model, characteristics=""):
+    kind = "Tablet" if "tablet" in (characteristics or "").lower() else "Telefon"
+    return f"{model} · {kind} (USB)"
+
+
 # ------------------------------------------------------------- yönetici
 class ADBManager:
     def __init__(self):
         self.scrcpy_proc = None
         self.serial = None
         self._ime_changed = False
-        self._size_cache = (0, None)
+        self._size_cache = (0, None, None)
+        self._names = {}
 
     @property
     def adb(self):
@@ -203,13 +246,30 @@ class ADBManager:
             serial, state = parts[0], parts[1]
             if ":" in serial or serial.startswith("emulator"):
                 continue  # Wi-Fi / emülatör hariç
-            m = re.search(r"model:(\S+)", line)
-            devs.append((serial, f"{m.group(1) if m else 'Android'} (USB)", state))
+            devs.append((serial, self.device_name(serial, line) if state == "device"
+                         else f"{serial} (USB)", state))
         return devs
+
+    def device_name(self, serial, devices_line=""):
+        """ro.product.model ile net model adı (telefon/tablet), önbellekli."""
+        if serial in self._names:
+            return self._names[serial]
+        _, model = self.run_adb("shell", "getprop", "ro.product.model",
+                                serial=serial, timeout=5)
+        model = model.strip().splitlines()[-1] if model.strip() else ""
+        if not model or "error" in model.lower():
+            m = re.search(r"model:(\S+)", devices_line)
+            model = m.group(1).replace("_", " ") if m else "Android"
+        _, chars = self.run_adb("shell", "getprop", "ro.build.characteristics",
+                                serial=serial, timeout=5)
+        name = device_label(model, chars)
+        self._names[serial] = name
+        return name
 
     # ---- scrcpy ----
     def build_scrcpy_cmd(self, serial, usb_count=1, extra=None, hw_keyboard=True,
-                         uhid_mouse=False, fullscreen=False):
+                         uhid_mouse=False, fullscreen=False, max_size=0,
+                         window=None):
         cmd = [self.scrcpy]
         cmd += ["-d"] if usb_count <= 1 else ["-s", serial]
         cmd += ["--window-title", WINDOW_TITLE,
@@ -218,12 +278,19 @@ class ADBManager:
             cmd.append("--keyboard=uhid")
         if uhid_mouse:
             cmd.append("--mouse=uhid")
+        if max_size:
+            cmd += ["-m", str(max_size)]
         if fullscreen:
             cmd.append("--fullscreen")
+        elif window:
+            cmd += ["--window-width", str(window[0]),
+                    "--window-height", str(window[1])]
         return cmd + list(extra or [])
 
     def start_scrcpy(self, serial, usb_count=1, extra=None, hw_keyboard=True,
-                     uhid_mouse=False, fullscreen=False):
+                     uhid_mouse=False, fullscreen=False, max_size=0,
+                     monitor=None):
+        """monitor: (genişlik, yükseklik) px - yatay cihazlarda pencereyi sığdırır."""
         self.stop_scrcpy()
         self.serial = serial
         if hw_keyboard:
@@ -231,8 +298,14 @@ class ADBManager:
             self.run_adb("shell", "settings", "put", "secure",
                          "show_ime_with_hard_keyboard", "0", serial=serial)
             self._ime_changed = True
+        window = None
+        if monitor and not fullscreen:
+            self._size_cache = (0, None, None)
+            dw, dh = self.screen_info(serial)
+            if dw > dh:  # yatay başlayan tablet/telefon
+                window = fit_window(dw, dh, *monitor)
         cmd = self.build_scrcpy_cmd(serial, usb_count, extra, hw_keyboard,
-                                    uhid_mouse, fullscreen)
+                                    uhid_mouse, fullscreen, max_size, window)
         self.scrcpy_proc = subprocess.Popen(
             cmd, creationflags=CREATE_NO_WINDOW,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -270,8 +343,7 @@ class ADBManager:
             return False, "PIN yalnızca rakamlardan oluşmalı."
         self.run_adb("shell", "input", "keyevent", "224", serial=serial)
         time.sleep(0.6)
-        self.run_adb("shell", "input", "swipe", "500", "1800", "500", "600",
-                     "200", serial=serial)
+        self.swipe(serial, "up", unlock=True, fresh=True)
         time.sleep(0.6)
         self.run_adb("shell", "input", "text", pin, serial=serial)
         time.sleep(0.2)
@@ -283,26 +355,27 @@ class ADBManager:
                                  serial=serial, timeout=5)
         return code == 0 and parse_typing_state(out)
 
-    def screen_info(self, serial):
-        """(w, h, landscape) - 2 sn önbellekli."""
-        t, val = self._size_cache
-        if val and time.time() - t < 2:
+    def screen_info(self, serial, fresh=False):
+        """(w, h) - ANLIK yöne göre (yatay ise genişlik>yükseklik). 2 sn önbellekli."""
+        t, ser, val = self._size_cache
+        if not fresh and val and ser == serial and time.time() - t < 2:
             return val
         _, out = self.run_adb("shell", "wm", "size", serial=serial, timeout=5)
-        m = re.findall(r"(\d+)x(\d+)", out)
-        w, h = (int(m[-1][0]), int(m[-1][1])) if m else (1080, 2340)
-        if w > h:
-            w, h = h, w
+        size = parse_wm_size(out) or (1080, 2340)
         _, o2 = self.run_adb("shell", "dumpsys", "input", serial=serial, timeout=5)
-        mo = re.search(r"SurfaceOrientation:\s*(\d)", o2)
-        landscape = bool(mo and mo.group(1) in ("1", "3"))
-        val = (w, h, landscape)
-        self._size_cache = (time.time(), val)
+        rot = parse_rotation(o2)
+        if "SurfaceOrientation" not in o2:
+            _, o3 = self.run_adb("shell", "dumpsys", "window", "displays",
+                                 serial=serial, timeout=5)
+            rot = parse_rotation(o3)
+        val = effective_size(size[0], size[1], rot)
+        self._size_cache = (time.time(), serial, val)
         return val
 
-    def swipe(self, serial, direction, app_drawer=False, duration=200):
-        w, h, land = self.screen_info(serial)
-        x1, y1, x2, y2 = swipe_coords(w, h, direction, land, app_drawer)
+    def swipe(self, serial, direction, app_drawer=False, duration=200,
+              unlock=False, fresh=False):
+        w, h = self.screen_info(serial, fresh=fresh)
+        x1, y1, x2, y2 = swipe_coords(w, h, direction, app_drawer, unlock)
         return self.run_adb("shell", "input", "swipe", str(x1), str(y1),
                             str(x2), str(y2), str(duration), serial=serial)
 

@@ -31,8 +31,63 @@ class T(unittest.TestCase):
     def test_swipe_coords(self):
         x1, y1, x2, y2 = am.swipe_coords(1080, 2400, "up")
         self.assertGreater(y1, y2)
-        x1, y1, x2, y2 = am.swipe_coords(1080, 2400, "left", landscape=True)
-        self.assertEqual(y1, 540); self.assertGreater(x1, x2)
+        # kilit kaydırma: X=W*0.5, Y H*0.85 -> H*0.25 (tablet 2560x1600 yatay)
+        self.assertEqual(am.swipe_coords(2560, 1600, "up", unlock=True),
+                         (1280, 1360, 1280, 400))
+        x1, y1, x2, y2 = am.swipe_coords(2560, 1600, "left")
+        self.assertEqual(y1, 800); self.assertGreater(x1, x2)
+
+    def test_size_and_rotation(self):
+        out = "Physical size: 1600x2560\nOverride size: 1200x1920\n"
+        self.assertEqual(am.parse_wm_size(out), (1200, 1920))
+        self.assertEqual(am.parse_wm_size("Physical size: 1080x2340"), (1080, 2340))
+        self.assertIsNone(am.parse_wm_size("error"))
+        self.assertEqual(am.parse_rotation("  SurfaceOrientation: 1"), 1)
+        self.assertEqual(am.parse_rotation("", "mCurrentRotation=ROTATION_270"), 3)
+        self.assertEqual(am.parse_rotation("nothing"), 0)
+        # telefon (doğal dikey) yatayda; tablet (doğal yatay) dikeyde
+        self.assertEqual(am.effective_size(1080, 2340, 1), (2340, 1080))
+        self.assertEqual(am.effective_size(1080, 2340, 0), (1080, 2340))
+        self.assertEqual(am.effective_size(2560, 1600, 0), (2560, 1600))
+        self.assertEqual(am.effective_size(2560, 1600, 3), (1600, 2560))
+
+    def test_screen_info_and_unlock_swipe(self):
+        m = am.ADBManager(); calls = []
+        def fake(*a, **k):
+            calls.append(a)
+            if a[:2] == ("shell", "wm"): return 0, "Physical size: 2560x1600"
+            if a[:2] == ("shell", "dumpsys"): return 0, "SurfaceOrientation: 0"
+            return 0, ""
+        m.run_adb = fake
+        self.assertEqual(m.screen_info("T"), (2560, 1600))
+        calls.clear(); m.swipe("T", "up", unlock=True, fresh=True)
+        self.assertEqual(calls[-1], ("shell", "input", "swipe", "1280", "1360",
+                                     "1280", "400", "200"))
+
+    def test_fit_window_and_cmd(self):
+        w, h = am.fit_window(2560, 1600, 1920, 1080)
+        self.assertLessEqual(w, 1920); self.assertLessEqual(h, 1080)
+        self.assertAlmostEqual(w / h, 2560 / 1600, places=1)
+        self.assertEqual(am.fit_window(800, 600, 1920, 1080), (800, 600))  # büyütme yok
+        mm = am.ADBManager()
+        c = mm.build_scrcpy_cmd("S", 1, max_size=1920, window=(1500, 900))
+        self.assertIn("-m", c); self.assertEqual(c[c.index("-m") + 1], "1920")
+        self.assertIn("--window-width", c)
+        c = mm.build_scrcpy_cmd("S", 1, fullscreen=True, window=(1500, 900))
+        self.assertIn("--fullscreen", c); self.assertNotIn("--window-width", c)
+        self.assertNotIn("-m", mm.build_scrcpy_cmd("S", 1))
+
+    def test_device_name(self):
+        self.assertEqual(am.device_label("SM-X700", "tablet"), "SM-X700 · Tablet (USB)")
+        self.assertEqual(am.device_label("SM-S918B", "default"), "SM-S918B · Telefon (USB)")
+        m = am.ADBManager()
+        def fake(*a, **k):
+            if a[:3] == ("shell", "getprop", "ro.product.model"): return 0, "SM-X700"
+            if a[:3] == ("shell", "getprop", "ro.build.characteristics"): return 0, "tablet,nosdcard"
+            if a[0] == "devices": return 0, "List of devices attached\nR9 device usb:1 model:SM_X700\n"
+            return 0, ""
+        m.run_adb = fake
+        self.assertEqual(m.list_devices(), [("R9", "SM-X700 · Tablet (USB)", "device")])
 
     def test_accumulator(self):
         a = g.SwipeAccumulator(idle=0.1, threshold=100)
