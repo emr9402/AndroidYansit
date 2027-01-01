@@ -1,27 +1,26 @@
-"""adb ve scrcpy yönetimi: otomatik indirme, cihaz algılama, güvenli çıkış."""
+"""adb ve scrcpy yönetimi (USB odaklı): indirme, cihaz algılama, kilit açma,
+fiziksel klavye modu, kaydırma/jest komutları ve güvenli çıkış."""
 import io
 import os
 import re
 import shutil
 import subprocess
-import sys
+import time
 import zipfile
 from datetime import datetime
 
 import requests
 
-BASE_DIR = (
-    os.path.dirname(os.path.abspath(sys.executable))
-    if getattr(sys, "frozen", False)
-    else os.path.dirname(os.path.abspath(__file__))
-)
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 TOOLS_DIR = os.path.join(BASE_DIR, "tools")
 IS_WIN = os.name == "nt"
 EXE = ".exe" if IS_WIN else ""
 CREATE_NO_WINDOW = 0x08000000 if IS_WIN else 0
 SCRCPY_API = "https://api.github.com/repos/Genymobile/scrcpy/releases/latest"
+WINDOW_TITLE = "AndroidYansit-Mirror"  # scrcpy penceresini tanımak için
 
 
+# ---------------------------------------------------------------- araçlar
 def _find_tool(name):
     """tools/ içinde (alt klasör dahil) araç ara."""
     for root, _dirs, files in os.walk(TOOLS_DIR):
@@ -73,7 +72,6 @@ def download_tools(progress=lambda msg: None):
     os.makedirs(TOOLS_DIR, exist_ok=True)
     with zipfile.ZipFile(buf) as z:
         z.extractall(TOOLS_DIR)
-    # tek üst klasör varsa içeriği tools/ köküne taşı
     entries = os.listdir(TOOLS_DIR)
     if len(entries) == 1 and os.path.isdir(os.path.join(TOOLS_DIR, entries[0])):
         sub = os.path.join(TOOLS_DIR, entries[0])
@@ -84,13 +82,64 @@ def download_tools(progress=lambda msg: None):
     return tools_ready()
 
 
+# ------------------------------------------------------- saf yardımcılar
+def validate_pin(pin):
+    """PIN yalnızca rakam olmalı (shell'e güvenli geçirmek için)."""
+    return bool(pin) and pin.isdigit() and len(pin) <= 16
+
+
+def parse_typing_state(dumpsys_out):
+    """`dumpsys input_method` çıktısından 'şu an yazı yazılıyor mu' tahmini.
+
+    - mInputShown=true  -> sanal klavye açık
+    - Fiziksel klavye modunda (show_ime_with_hard_keyboard=0) klavye hiç
+      görünmez; bu yüzden odaktaki editörün EditorInfo.inputType değeri
+      de kontrol edilir (0x0 = yazı alanı yok).
+    """
+    if re.search(r"mInputShown=true", dumpsys_out) or \
+            re.search(r"isInputViewShown=true", dumpsys_out):
+        return True
+    for m in re.finditer(
+            r"(?:mCurAttribute|mCurEditorInfo|EditorInfo)[^\n]*?inputType=0x([0-9a-fA-F]+)",
+            dumpsys_out):
+        if int(m.group(1), 16) != 0:
+            return True
+    # Yeni Android sürümlerinde bilgi alt satırda olabilir
+    for m in re.finditer(r"^\s*inputType=0x([0-9a-fA-F]+)", dumpsys_out, re.M):
+        if int(m.group(1), 16) != 0:
+            return True
+    return False
+
+
+def swipe_coords(w, h, direction, landscape=False, app_drawer=False):
+    """Ekran boyutuna göre (x1, y1, x2, y2) parmak hareketi üretir.
+
+    w, h dikey (portrait) fiziksel boyuttur; landscape ise yer değiştirir.
+    direction: 'up' | 'down' | 'left' | 'right' (PARMAĞIN gittiği yön).
+    """
+    if landscape:
+        w, h = h, w
+    cx, cy = w // 2, h // 2
+    if direction == "up":
+        a, b = (0.88, 0.30) if app_drawer else (0.75, 0.25)
+        return cx, int(h * a), cx, int(h * b)
+    if direction == "down":
+        return cx, int(h * 0.25), cx, int(h * 0.75)
+    if direction == "left":
+        return int(w * 0.80), cy, int(w * 0.20), cy
+    if direction == "right":
+        return int(w * 0.20), cy, int(w * 0.80), cy
+    raise ValueError(direction)
+
+
+# ------------------------------------------------------------- yönetici
 class ADBManager:
     def __init__(self):
         self.scrcpy_proc = None
-        self.wireless_active = False
-        self.wireless_addr = None
+        self.serial = None
+        self._ime_changed = False
+        self._size_cache = (0, None)
 
-    # ---- yardımcılar ----
     @property
     def adb(self):
         return _find_tool("adb") or "adb"
@@ -113,9 +162,9 @@ class ADBManager:
         except subprocess.TimeoutExpired:
             return 1, "Zaman aşımı."
 
-    # ---- cihazlar ----
+    # ---- cihazlar (yalnızca USB) ----
     def list_devices(self):
-        """[(serial, açıklama, durum)] döner."""
+        """[(serial, açıklama, durum)] - sadece USB bağlı cihazlar."""
         code, out = self.run_adb("devices", "-l")
         devs = []
         for line in out.splitlines()[1:]:
@@ -123,29 +172,44 @@ class ADBManager:
             if len(parts) < 2 or line.startswith("*"):
                 continue
             serial, state = parts[0], parts[1]
+            if ":" in serial or serial.startswith("emulator"):
+                continue  # Wi-Fi / emülatör hariç
             m = re.search(r"model:(\S+)", line)
-            model = m.group(1) if m else "Android"
-            kind = "Wi-Fi" if ":" in serial else "USB"
-            devs.append((serial, f"{model} ({kind})", state))
+            devs.append((serial, f"{m.group(1) if m else 'Android'} (USB)", state))
         return devs
 
-    def get_device_ip(self, serial):
-        code, out = self.run_adb("shell", "ip", "route", serial=serial)
-        m = re.search(r"wlan0.*?src (\d+\.\d+\.\d+\.\d+)", out)
-        if m:
-            return m.group(1)
-        code, out = self.run_adb("shell", "ip", "-f", "inet", "addr", "show",
-                                 "wlan0", serial=serial)
-        m = re.search(r"inet (\d+\.\d+\.\d+\.\d+)", out)
-        return m.group(1) if m else None
-
     # ---- scrcpy ----
-    def start_scrcpy(self, serial, extra=None):
+    def build_scrcpy_cmd(self, serial, usb_count=1, extra=None, hw_keyboard=True,
+                         uhid_mouse=False, fullscreen=False):
+        cmd = [self.scrcpy]
+        cmd += ["-d"] if usb_count <= 1 else ["-s", serial]
+        cmd += ["--window-title", WINDOW_TITLE]
+        if hw_keyboard:
+            cmd.append("--keyboard=uhid")
+        if uhid_mouse:
+            cmd.append("--mouse=uhid")
+        if fullscreen:
+            cmd.append("--fullscreen")
+        return cmd + list(extra or [])
+
+    def start_scrcpy(self, serial, usb_count=1, extra=None, hw_keyboard=True,
+                     uhid_mouse=False, fullscreen=False):
         self.stop_scrcpy()
-        cmd = [self.scrcpy, "-s", serial] + (extra or [])
+        self.serial = serial
+        if hw_keyboard:
+            # Sanal klavye, fiziksel klavye varken açılmasın
+            self.run_adb("shell", "settings", "put", "secure",
+                         "show_ime_with_hard_keyboard", "0", serial=serial)
+            self._ime_changed = True
+        cmd = self.build_scrcpy_cmd(serial, usb_count, extra, hw_keyboard,
+                                    uhid_mouse, fullscreen)
         self.scrcpy_proc = subprocess.Popen(
             cmd, creationflags=CREATE_NO_WINDOW,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return cmd
+
+    def scrcpy_running(self):
+        return bool(self.scrcpy_proc and self.scrcpy_proc.poll() is None)
 
     def stop_scrcpy(self):
         p = self.scrcpy_proc
@@ -156,36 +220,61 @@ class ADBManager:
             except subprocess.TimeoutExpired:
                 p.kill()
         self.scrcpy_proc = None
-
-    # ---- kablosuz ----
-    def switch_to_wifi(self, serial):
-        ip = self.get_device_ip(serial)
-        if not ip:
-            return False, "Cihazın Wi-Fi IP adresi bulunamadı."
-        self.run_adb("tcpip", "5555", serial=serial)
-        import time
-        time.sleep(2)
-        code, out = self.run_adb("connect", f"{ip}:5555")
-        ok = "connected" in out.lower() and "cannot" not in out.lower()
-        if ok:
-            self.wireless_active = True
-            self.wireless_addr = f"{ip}:5555"
-        return ok, out
+        if self._ime_changed and self.serial:
+            # Ayarı eski haline getir
+            self.run_adb("shell", "settings", "put", "secure",
+                         "show_ime_with_hard_keyboard", "1",
+                         serial=self.serial, timeout=8)
+        self._ime_changed = False
 
     def safe_shutdown(self):
-        """scrcpy'yi kapat, 5555 portunu kapat, adb disconnect."""
         self.stop_scrcpy()
-        if self.wireless_active:
-            target = self.wireless_addr
-            self.run_adb("usb", serial=target, timeout=8)
-            self.run_adb("disconnect", target or "", timeout=8)
-        self.run_adb("disconnect", timeout=8)
-        self.wireless_active = False
-        self.wireless_addr = None
 
     # ---- kontrol ----
     def keyevent(self, serial, code):
         return self.run_adb("shell", "input", "keyevent", str(code), serial=serial)
+
+    def unlock_with_pin(self, serial, pin):
+        """Uyandır -> yukarı kaydır -> PIN yaz -> Enter."""
+        if not validate_pin(pin):
+            return False, "PIN yalnızca rakamlardan oluşmalı."
+        self.run_adb("shell", "input", "keyevent", "224", serial=serial)
+        time.sleep(0.6)
+        self.run_adb("shell", "input", "swipe", "500", "1800", "500", "600",
+                     "200", serial=serial)
+        time.sleep(0.6)
+        self.run_adb("shell", "input", "text", pin, serial=serial)
+        time.sleep(0.2)
+        self.run_adb("shell", "input", "keyevent", "66", serial=serial)
+        return True, "PIN gönderildi."
+
+    def is_typing(self, serial):
+        code, out = self.run_adb("shell", "dumpsys", "input_method",
+                                 serial=serial, timeout=5)
+        return code == 0 and parse_typing_state(out)
+
+    def screen_info(self, serial):
+        """(w, h, landscape) - 2 sn önbellekli."""
+        t, val = self._size_cache
+        if val and time.time() - t < 2:
+            return val
+        _, out = self.run_adb("shell", "wm", "size", serial=serial, timeout=5)
+        m = re.findall(r"(\d+)x(\d+)", out)
+        w, h = (int(m[-1][0]), int(m[-1][1])) if m else (1080, 2340)
+        if w > h:
+            w, h = h, w
+        _, o2 = self.run_adb("shell", "dumpsys", "input", serial=serial, timeout=5)
+        mo = re.search(r"SurfaceOrientation:\s*(\d)", o2)
+        landscape = bool(mo and mo.group(1) in ("1", "3"))
+        val = (w, h, landscape)
+        self._size_cache = (time.time(), val)
+        return val
+
+    def swipe(self, serial, direction, app_drawer=False, duration=200):
+        w, h, land = self.screen_info(serial)
+        x1, y1, x2, y2 = swipe_coords(w, h, direction, land, app_drawer)
+        return self.run_adb("shell", "input", "swipe", str(x1), str(y1),
+                            str(x2), str(y2), str(duration), serial=serial)
 
     def install_apk(self, serial, path):
         return self.run_adb("install", "-r", path, serial=serial, timeout=300)
@@ -195,8 +284,8 @@ class ADBManager:
         os.makedirs(out_dir, exist_ok=True)
         path = os.path.join(
             out_dir, f"android_{datetime.now():%Y%m%d_%H%M%S}.png")
-        cmd = [self.adb, "-s", serial, "exec-out", "screencap", "-p"]
-        p = subprocess.run(cmd, capture_output=True, timeout=30,
+        p = subprocess.run([self.adb, "-s", serial, "exec-out", "screencap", "-p"],
+                           capture_output=True, timeout=30,
                            creationflags=CREATE_NO_WINDOW)
         if p.returncode != 0 or not p.stdout:
             return None

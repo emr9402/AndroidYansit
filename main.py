@@ -6,6 +6,7 @@ import webbrowser
 import customtkinter as ctk
 
 import adb_manager as am
+import gestures
 import updater
 
 try:
@@ -31,13 +32,24 @@ class App(BaseTk):
             except Exception:
                 pass
         self.title(f"AndroidYansit v{updater.CURRENT_VERSION}")
-        self.geometry("560x780")
-        self.minsize(520, 700)
+        self.geometry("580x860")
+        self.minsize(540, 600)
         self.configure(fg_color=BLACK)
         self.mgr = am.ADBManager()
         self.devices = []
         self._closing = False
+        self.opt = {"full": False, "kb": True, "uhid_mouse": False,
+                    "smart_q": True, "swipe_mode": False}
+        self.pin_value = ""
         self._build()
+        for v in (self.var_full, self.var_kb, self.var_uhid_mouse,
+                  self.var_q, self.var_swipe):
+            v.trace_add("write", self._sync_opts)
+        self.pin.bind("<KeyRelease>", self._sync_opts)
+        self._sync_opts()
+        self.hooks = gestures.InputHooks(self.mgr, self._active_serial,
+                                         lambda: self.opt, self.say)
+        self.hooks.start()
         self.protocol("WM_DELETE_WINDOW", self.on_close)
         self.bg(self._startup)
 
@@ -49,7 +61,7 @@ class App(BaseTk):
                              border_width=1, border_color="#1f1f1f", **kw)
 
     def card(self, title):
-        f = ctk.CTkFrame(self, fg_color=CARD, corner_radius=14,
+        f = ctk.CTkFrame(self.body, fg_color=CARD, corner_radius=14,
                          border_width=1, border_color="#1a1a1a")
         f.pack(fill="x", padx=16, pady=6)
         ctk.CTkLabel(f, text=title, text_color=MUTED,
@@ -69,6 +81,17 @@ class App(BaseTk):
                                         fg_color="#2e7d32", hover_color="#388e3c")
         self.update_btn.pack(side="right", padx=8, pady=6)
 
+        # alt sabit çubuk + kaydırılabilir gövde
+        self.status = ctk.CTkLabel(self, text="Hazır", text_color=MUTED,
+                                   wraplength=500)
+        self.status.pack(side="bottom", pady=6)
+        self.btn(self, "GÜVENLİ ÇIKIŞ", lambda: self.bg(self.safe_exit),
+                 DANGER, DANGER_H, height=48,
+                 font=ctk.CTkFont(size=15, weight="bold")
+                 ).pack(side="bottom", fill="x", padx=16, pady=(10, 4))
+        self.body = ctk.CTkScrollableFrame(self, fg_color=BLACK)
+        self.body.pack(fill="both", expand=True)
+
         c = self.card("CİHAZLAR")
         row = ctk.CTkFrame(c, fg_color="transparent")
         row.pack(fill="x", padx=14, pady=(0, 12))
@@ -79,14 +102,51 @@ class App(BaseTk):
         self.btn(row, "Yenile", lambda: self.bg(self.refresh), width=80
                  ).pack(side="left", padx=(8, 0))
 
-        c = self.card("YANSIT")
+        c = self.card("YANSIT (USB)")
         self.btn(c, "Normal Yansıt", lambda: self.bg(self.mirror, []),
                  ACCENT, ACCENT_H).pack(fill="x", padx=14, pady=3)
         self.btn(c, "Telefon Ekranı Kapalı Yansıt",
                  lambda: self.bg(self.mirror, ["--turn-screen-off", "--stay-awake"])
                  ).pack(fill="x", padx=14, pady=3)
-        self.btn(c, "Kablosuz (Wi-Fi) Geçiş Yap", lambda: self.bg(self.wifi)
-                 ).pack(fill="x", padx=14, pady=(3, 12))
+        self.var_full = ctk.BooleanVar(value=False)
+        self.var_kb = ctk.BooleanVar(value=True)
+        self.var_uhid_mouse = ctk.BooleanVar(value=False)
+        self.var_q = ctk.BooleanVar(value=True)
+        self.var_swipe = ctk.BooleanVar(value=False)
+        for text, var in (
+                ("Tam Ekran Başlat (--fullscreen)", self.var_full),
+                ("Fiziksel klavye modu (sanal klavye açılmasın)", self.var_kb),
+                ("Fareyi de UHID yap (--mouse=uhid)", self.var_uhid_mouse),
+                ("Akıllı Q: yazmıyorken Q = Ana ekran", self.var_q),
+                ("Touchpad 2 parmak kaydırma -> dokunmatik swipe", self.var_swipe)):
+            ctk.CTkSwitch(c, text=text, variable=var, progress_color=ACCENT
+                          ).pack(anchor="w", padx=16, pady=3)
+        r = ctk.CTkFrame(c, fg_color="transparent")
+        r.pack(fill="x", padx=14, pady=(6, 4))
+        self.btn(r, "Tam Ekran Aç/Kapat (Alt+F)", self.toggle_full
+                 ).pack(side="left", expand=True, fill="x", padx=2)
+        self.btn(r, "Uygulama Çekmecesi", lambda: self.bg(self.drawer)
+                 ).pack(side="left", expand=True, fill="x", padx=2)
+        ctk.CTkLabel(c, text="Kısayollar (yansıtma penceresi odaktayken):\n"
+                     "Alt+F tam ekran · Ctrl+Alt+H ana ekran · Ctrl+Alt+A uygulama "
+                     "çekmecesi\n3 parmak yukarı: Windows Ayarları > Touchpad > "
+                     "3 parmak > Özel > Yukarı = Ctrl+Alt+H",
+                     text_color=MUTED, justify="left", wraplength=470
+                     ).pack(anchor="w", padx=16, pady=(2, 12))
+
+        c = self.card("KİLİT AÇ (PIN GÖNDER)")
+        r = ctk.CTkFrame(c, fg_color="transparent")
+        r.pack(fill="x", padx=14, pady=(0, 6))
+        self.pin = ctk.CTkEntry(r, placeholder_text="PIN", show="•", height=40,
+                                fg_color="#111", border_color="#1f1f1f")
+        self.pin.pack(side="left", fill="x", expand=True)
+        self.pin.bind("<Return>", lambda e: self.bg(self.unlock))
+        self.btn(r, "Kilidi Aç", lambda: self.bg(self.unlock), ACCENT, ACCENT_H,
+                 width=110).pack(side="left", padx=(8, 0))
+        ctk.CTkLabel(c, text="Samsung kilit ekranı yansıtmada siyah görünse de PIN "
+                     "adb ile gönderilir. PIN kaydedilmez.", text_color=MUTED,
+                     wraplength=470, justify="left"
+                     ).pack(anchor="w", padx=16, pady=(0, 10))
 
         c = self.card("KONTROL")
         r = ctk.CTkFrame(c, fg_color="transparent")
@@ -115,14 +175,6 @@ class App(BaseTk):
         self.btn(c, "Ekran Görüntüsü Al", lambda: self.bg(self.shot)
                  ).pack(fill="x", padx=14, pady=(3, 12))
 
-        self.btn(self, "GÜVENLİ ÇIKIŞ", lambda: self.bg(self.safe_exit),
-                 DANGER, DANGER_H, height=48,
-                 font=ctk.CTkFont(size=15, weight="bold")
-                 ).pack(fill="x", padx=16, pady=(10, 4))
-        self.status = ctk.CTkLabel(self, text="Hazır", text_color=MUTED,
-                                   wraplength=500)
-        self.status.pack(pady=6)
-
     # ---------- yardımcılar ----------
     def bg(self, fn, *a):
         threading.Thread(target=fn, args=a, daemon=True).start()
@@ -136,6 +188,9 @@ class App(BaseTk):
 
     def say(self, msg):
         self.ui(lambda: self.status.configure(text=msg))
+
+    def _active_serial(self):
+        return self.mgr.serial if self.mgr.scrcpy_running() else None
 
     def serial(self):
         v = self.dev_menu.get()
@@ -192,18 +247,37 @@ class App(BaseTk):
 
     def mirror(self, extra):
         s = self.serial()
-        if s:
-            self.mgr.start_scrcpy(s, extra)
-            self.say("Yansıtma başlatıldı.")
+        if not s:
+            return
+        o = self.opt
+        self.mgr.start_scrcpy(
+            s, len(self.devices), extra, hw_keyboard=o["kb"],
+            uhid_mouse=o["uhid_mouse"], fullscreen=o["full"])
+        self.say("Yansıtma başlatıldı (USB).")
 
-    def wifi(self):
+    def unlock(self):
         s = self.serial()
         if not s:
             return
-        self.say("Kablosuz bağlantı kuruluyor...")
-        ok, out = self.mgr.switch_to_wifi(s)
-        self.say(("Wi-Fi bağlandı: " if ok else "Hata: ") + out)
-        self.refresh(quiet=True)
+        pin = self.pin_value
+        self.say("PIN gönderiliyor...")
+        ok, msg = self.mgr.unlock_with_pin(s, pin)
+        self.say(msg)
+
+    def toggle_full(self):
+        if not gestures.toggle_fullscreen():
+            self.say("Yansıtma penceresi bulunamadı (önce yansıtmayı başlatın).")
+
+    def drawer(self):
+        s = self.serial()
+        if s:
+            self.mgr.swipe(s, "up", app_drawer=True)
+
+    def _sync_opts(self, *_):
+        self.opt = {"full": self.var_full.get(), "kb": self.var_kb.get(),
+                    "uhid_mouse": self.var_uhid_mouse.get(),
+                    "smart_q": self.var_q.get(), "swipe_mode": self.var_swipe.get()}
+        self.pin_value = self.pin.get()
 
     def key(self, code):
         s = self.serial()
@@ -237,6 +311,7 @@ class App(BaseTk):
     def on_close(self):
         self._closing = True
         try:
+            self.hooks.stop()
             self.mgr.safe_shutdown()
         finally:
             self.destroy()
