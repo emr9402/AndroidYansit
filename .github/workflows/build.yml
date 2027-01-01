@@ -1,0 +1,80 @@
+name: Build Windows EXE
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pip install -r requirements.txt pyinstaller
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build AndroidYansit.exe with PyInstaller
+        shell: pwsh
+        run: |
+          pyinstaller --onefile --noconsole --name AndroidYansit --collect-all customtkinter --collect-all tkinterdnd2 main.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify build output
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "dist/AndroidYansit.exe")) {
+            throw "dist/AndroidYansit.exe was not generated."
+          }
+          Get-Item "dist/AndroidYansit.exe" | Select-Object Name, Length
+
+      - name: Upload Actions Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AndroidYansit-Windows
+          path: dist/AndroidYansit.exe
+          if-no-files-found: error
+
+      - name: Publish to GitHub Releases
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $content = Get-Content -Raw -Encoding utf8 updater.py
+          if ($content -match 'CURRENT_VERSION\s*=\s*["'']([^"'']+)["'']') {
+            $version = $Matches[1]
+          } else {
+            $version = "1.0.0"
+          }
+          $tag = "v$version"
+          $repo = "${{ github.repository }}"
+
+          $ErrorActionPreference = "Continue"
+          gh release view $tag --repo $repo > $null 2>&1
+          $exists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = "Stop"
+
+          if ($exists) {
+            gh release upload $tag dist/AndroidYansit.exe --repo $repo --clobber
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            gh release create $tag dist/AndroidYansit.exe --repo $repo --target "$env:GITHUB_SHA" --title "AndroidYansit $tag" --generate-notes
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }

@@ -10,7 +10,11 @@ from datetime import datetime
 
 import requests
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+BASE_DIR = (
+    os.path.dirname(os.path.abspath(sys.executable))
+    if getattr(sys, "frozen", False)
+    else os.path.dirname(os.path.abspath(__file__))
+)
 TOOLS_DIR = os.path.join(BASE_DIR, "tools")
 IS_WIN = os.name == "nt"
 EXE = ".exe" if IS_WIN else ""
