@@ -1,0 +1,50 @@
+name: Build Android APK
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "phone/**"
+      - ".github/workflows/android.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: android-actions/setup-android@v3
+
+      - name: Build debug APK
+        working-directory: phone
+        run: ./gradlew assembleDebug --no-daemon
+
+      - name: Rename APK
+        run: cp phone/app/build/outputs/apk/debug/app-debug.apk AndroidYansit.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AndroidYansit-APK
+          path: AndroidYansit.apk
+          if-no-files-found: error
+
+      - name: Publish to GitHub Releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="v$(grep -oP 'versionName = "\K[^"]+' phone/app/build.gradle.kts)-android"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" AndroidYansit.apk --clobber
+          else
+            gh release create "$TAG" AndroidYansit.apk --target "$GITHUB_SHA" --title "AndroidYansit Android $TAG" --generate-notes --latest=false
+          fi
