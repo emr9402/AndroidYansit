@@ -35,10 +35,11 @@ class App(BaseTk):
         self.devices = []
         self._closing = False
         self.opt = {"full": False, "kb": True, "uhid_mouse": False,
-                    "smart_q": True, "swipe_mode": False, "max_size": 0}
+                    "smart_q": True, "swipe_mode": False, "max_size": 0,
+                    "game": False}
         self.pin_value = ""
         self._build()
-        for v in (self.var_full, self.var_kb, self.var_uhid_mouse,
+        for v in (self.var_game, self.var_full, self.var_kb, self.var_uhid_mouse,
                   self.var_q, self.var_swipe):
             v.trace_add("write", self._sync_opts)
         self.pin.bind("<KeyRelease>", self._sync_opts)
@@ -110,8 +111,16 @@ class App(BaseTk):
         self.var_full = ctk.BooleanVar(value=False)
         self.var_kb = ctk.BooleanVar(value=True)
         self.var_uhid_mouse = ctk.BooleanVar(value=False)
+        self.var_game = ctk.BooleanVar(value=False)
         self.var_q = ctk.BooleanVar(value=True)
         self.var_swipe = ctk.BooleanVar(value=False)
+        ctk.CTkSwitch(c, text="Oyun Modu (Fare Kilidi + Düşük Gecikme)",
+                      variable=self.var_game, progress_color="#e53935"
+                      ).pack(anchor="w", padx=16, pady=(6, 0))
+        ctk.CTkLabel(c, text="Fare kilidini açmak için Sol Alt tuşuna basın. "
+                     "Oyun Modu açıkken Q tuşu normal tuş olarak oyuna gider.",
+                     text_color=MUTED, wraplength=470, justify="left"
+                     ).pack(anchor="w", padx=16, pady=(0, 6))
         for text, var in (
                 ("Tam Ekran Başlat (--fullscreen)", self.var_full),
                 ("Fiziksel klavye modu (sanal klavye açılmasın)", self.var_kb),
@@ -279,7 +288,7 @@ class App(BaseTk):
         self.mgr.start_scrcpy(
             s, len(self.devices), extra, hw_keyboard=o["kb"],
             uhid_mouse=o["uhid_mouse"], fullscreen=o["full"],
-            max_size=o["max_size"], monitor=self.monitor)
+            max_size=o["max_size"], monitor=self.monitor, game=o["game"])
         self.say("Yansıtma başlatıldı (USB).")
 
     def unlock(self):
@@ -303,7 +312,8 @@ class App(BaseTk):
     def _sync_opts(self, *_):
         self.opt = {"full": self.var_full.get(), "kb": self.var_kb.get(),
                     "uhid_mouse": self.var_uhid_mouse.get(),
-                    "smart_q": self.var_q.get(), "swipe_mode": self.var_swipe.get(),
+                    "game": self.var_game.get(),
+                    "smart_q": self.var_q.get() and not self.var_game.get(), "swipe_mode": self.var_swipe.get(),
                     "max_size": {"1920p": 1920, "1280p": 1280}.get(
                         self.res_menu.get(), 0)}
         self.pin_value = self.pin.get()

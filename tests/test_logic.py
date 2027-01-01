@@ -77,6 +77,16 @@ class T(unittest.TestCase):
         self.assertIn("--fullscreen", c); self.assertNotIn("--window-width", c)
         self.assertNotIn("-m", mm.build_scrcpy_cmd("S", 1))
 
+    def test_game_mode(self):
+        m = am.ADBManager()
+        c = m.build_scrcpy_cmd("S", 1, extra=["--turn-screen-off", "--stay-awake"],
+                               hw_keyboard=False, game=True)
+        for a in ("--mouse=uhid", "--keyboard=uhid", "--max-fps=60",
+                  "--video-bit-rate=8M", "--turn-screen-off", "--stay-awake"):
+            self.assertEqual(c.count(a), 1, a)
+        c = m.build_scrcpy_cmd("S", 1, hw_keyboard=False)
+        self.assertNotIn("--max-fps=60", c); self.assertNotIn("--mouse=uhid", c)
+
     def test_device_name(self):
         self.assertEqual(am.device_label("SM-X700", "tablet"), "SM-X700 · Tablet (USB)")
         self.assertEqual(am.device_label("SM-S918B", "default"), "SM-S918B · Telefon (USB)")

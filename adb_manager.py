@@ -22,6 +22,8 @@ IS_WIN = os.name == "nt"
 EXE = ".exe" if IS_WIN else ""
 CREATE_NO_WINDOW = 0x08000000 if IS_WIN else 0
 SCRCPY_API = "https://api.github.com/repos/Genymobile/scrcpy/releases/latest"
+GAME_FLAGS = ["--max-fps=60", "--video-bit-rate=8M", "--turn-screen-off",
+              "--stay-awake"]  # + --mouse=uhid --keyboard=uhid (build içinde)
 WINDOW_TITLE = "AndroidYansit-Mirror"  # scrcpy penceresini tanımak için
 
 
@@ -269,7 +271,10 @@ class ADBManager:
     # ---- scrcpy ----
     def build_scrcpy_cmd(self, serial, usb_count=1, extra=None, hw_keyboard=True,
                          uhid_mouse=False, fullscreen=False, max_size=0,
-                         window=None):
+                         window=None, game=False):
+        if game:  # Oyun Modu: fare/klavye UHID zorunlu
+            hw_keyboard = uhid_mouse = True
+            extra = list(extra or []) + GAME_FLAGS
         cmd = [self.scrcpy]
         cmd += ["-d"] if usb_count <= 1 else ["-s", serial]
         cmd += ["--window-title", WINDOW_TITLE,
@@ -285,14 +290,19 @@ class ADBManager:
         elif window:
             cmd += ["--window-width", str(window[0]),
                     "--window-height", str(window[1])]
-        return cmd + list(extra or [])
+        out = list(cmd)
+        for a in extra or []:  # tekrarlayan parametreleri ele
+            if a not in out:
+                out.append(a)
+        return out
 
     def start_scrcpy(self, serial, usb_count=1, extra=None, hw_keyboard=True,
                      uhid_mouse=False, fullscreen=False, max_size=0,
-                     monitor=None):
+                     monitor=None, game=False):
         """monitor: (genişlik, yükseklik) px - yatay cihazlarda pencereyi sığdırır."""
         self.stop_scrcpy()
         self.serial = serial
+        hw_keyboard = hw_keyboard or game
         if hw_keyboard:
             # Sanal klavye, fiziksel klavye varken açılmasın
             self.run_adb("shell", "settings", "put", "secure",
@@ -305,7 +315,7 @@ class ADBManager:
             if dw > dh:  # yatay başlayan tablet/telefon
                 window = fit_window(dw, dh, *monitor)
         cmd = self.build_scrcpy_cmd(serial, usb_count, extra, hw_keyboard,
-                                    uhid_mouse, fullscreen, max_size, window)
+                                    uhid_mouse, fullscreen, max_size, window, game)
         self.scrcpy_proc = subprocess.Popen(
             cmd, creationflags=CREATE_NO_WINDOW,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
