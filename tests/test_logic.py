@@ -22,11 +22,44 @@ class T(unittest.TestCase):
 
     def test_scrcpy_cmd(self):
         m = am.ADBManager()
-        c = m.build_scrcpy_cmd("S1", 1, hw_keyboard=True, uhid_mouse=True, fullscreen=True)
-        for a in ("-d", "--keyboard=uhid", "--mouse=uhid", "--fullscreen"):
+        m._models["S1"] = "SM-S918B"
+        c = m.build_scrcpy_cmd("S1", hw_keyboard=True, uhid_mouse=True, fullscreen=True)
+        for a in ("-s", "S1", "--window-title", "SM-S918B",
+                  "--keyboard=uhid", "--mouse=uhid", "--fullscreen"):
             self.assertIn(a, c)
-        c = m.build_scrcpy_cmd("S1", 2, hw_keyboard=False)
+        self.assertNotIn("-d", c)
+        c = m.build_scrcpy_cmd("S1", hw_keyboard=False)
         self.assertIn("-s", c); self.assertNotIn("-d", c); self.assertNotIn("--keyboard=uhid", c)
+
+    def test_multi_scrcpy_titles(self):
+        class FakeProc:
+            def poll(self): return None
+            def terminate(self): pass
+            def wait(self, t=None): pass
+            def kill(self): pass
+
+        m = am.ADBManager()
+        m._models = {"AAAA1111": "SM-S918B", "BBBB2222": "SM-X700", "CCCC3333": "SM-S918B"}
+        t1 = m.window_title("AAAA1111")
+        m.window_titles["AAAA1111"] = t1
+        m.scrcpy_procs["AAAA1111"] = FakeProc()
+        t2 = m.window_title("BBBB2222")
+        m.window_titles["BBBB2222"] = t2
+        m.scrcpy_procs["BBBB2222"] = FakeProc()
+        t3 = m.window_title("CCCC3333")
+        m.window_titles["CCCC3333"] = t3
+        m.scrcpy_procs["CCCC3333"] = FakeProc()
+
+        self.assertEqual(t1, "SM-S918B")
+        self.assertEqual(t2, "SM-X700")
+        self.assertEqual(t3, "SM-S918B (3333)")
+        self.assertEqual(m.serial_for_title("SM-S918B"), "AAAA1111")
+        self.assertEqual(m.serial_for_title("SM-X700"), "BBBB2222")
+        self.assertEqual(m.serial_for_title("SM-S918B (3333)"), "CCCC3333")
+        self.assertIsNone(m.serial_for_title("Yok"))
+        m.stop_scrcpy("AAAA1111")
+        self.assertFalse(m.scrcpy_running("AAAA1111"))
+        self.assertTrue(m.scrcpy_running("BBBB2222"))
 
     def test_swipe_coords(self):
         x1, y1, x2, y2 = am.swipe_coords(1080, 2400, "up")
@@ -70,21 +103,21 @@ class T(unittest.TestCase):
         self.assertAlmostEqual(w / h, 2560 / 1600, places=1)
         self.assertEqual(am.fit_window(800, 600, 1920, 1080), (800, 600))  # büyütme yok
         mm = am.ADBManager()
-        c = mm.build_scrcpy_cmd("S", 1, max_size=1920, window=(1500, 900))
+        c = mm.build_scrcpy_cmd("S", max_size=1920, window=(1500, 900))
         self.assertIn("-m", c); self.assertEqual(c[c.index("-m") + 1], "1920")
         self.assertIn("--window-width", c)
-        c = mm.build_scrcpy_cmd("S", 1, fullscreen=True, window=(1500, 900))
+        c = mm.build_scrcpy_cmd("S", fullscreen=True, window=(1500, 900))
         self.assertIn("--fullscreen", c); self.assertNotIn("--window-width", c)
-        self.assertNotIn("-m", mm.build_scrcpy_cmd("S", 1))
+        self.assertNotIn("-m", mm.build_scrcpy_cmd("S"))
 
     def test_game_mode(self):
         m = am.ADBManager()
-        c = m.build_scrcpy_cmd("S", 1, extra=["--turn-screen-off", "--stay-awake"],
+        c = m.build_scrcpy_cmd("S", extra=["--turn-screen-off", "--stay-awake"],
                                hw_keyboard=False, game=True)
         for a in ("--mouse=uhid", "--keyboard=uhid", "--max-fps=60",
                   "--video-bit-rate=8M", "--turn-screen-off", "--stay-awake"):
             self.assertEqual(c.count(a), 1, a)
-        c = m.build_scrcpy_cmd("S", 1, hw_keyboard=False)
+        c = m.build_scrcpy_cmd("S", hw_keyboard=False)
         self.assertNotIn("--max-fps=60", c); self.assertNotIn("--mouse=uhid", c)
 
     def test_device_name(self):
@@ -110,13 +143,67 @@ class T(unittest.TestCase):
         a.add(0, 30, now=3); self.assertIsNone(a.pop(now=4))  # eşik altı
 
     def test_scrcpy_push_target(self):
-        c = am.ADBManager().build_scrcpy_cmd("S1", 1)
+        c = am.ADBManager().build_scrcpy_cmd("S1")
         self.assertIn("--push-target=/sdcard/Download/", c)
 
     def test_decode_drop(self):
         self.assertEqual(am.decode_drop_path("C:\\x\\a b.apk"), "C:\\x\\a b.apk")
         tr = "Çalışma ığüşöç.png"
         self.assertEqual(am.decode_drop_path(tr.encode("utf-8")), tr)
+
+    def test_parse_ls_output(self):
+        out = "\n".join([
+            "Fotoğraf 1.jpg",
+            "Klasör/",
+            "uygulama.apk",
+            "",
+            "ls: /sdcard/x: No such file or directory",
+        ])
+        self.assertEqual(am.parse_ls_output(out), ["Fotoğraf 1.jpg", "uygulama.apk"])
+
+    def test_bridge_transfer(self):
+        m = am.ADBManager()
+        calls = []
+        created_tmp = []
+
+        def fake(*a, serial=None, **k):
+            calls.append((serial, a))
+            if a[0] == "pull":
+                local_path = a[2]
+                created_tmp.append(os.path.dirname(local_path))
+                with open(local_path, "wb") as f:
+                    f.write(b"data")
+                return 0, "1 file pulled"
+            return 0, "Success"
+
+        m.run_adb = fake
+        # src == dst reddedilir
+        ok, total, errs = m.bridge_transfer("A", "A", "/sdcard/Download", ["x.jpg"])
+        self.assertEqual(ok, 0); self.assertEqual(total, 1); self.assertTrue(errs)
+
+        # normal dosya + apk (install_apks=True)
+        calls.clear(); created_tmp.clear()
+        ok, total, errs = m.bridge_transfer(
+            "SRC", "DST", "/sdcard/Download/", ["Fotoğraf 1.jpg", "app.apk"],
+            install_apks=True)
+        self.assertEqual((ok, total, errs), (2, 2, []))
+        self.assertEqual(calls[0][0], "SRC"); self.assertEqual(calls[0][1][0], "pull")
+        self.assertEqual(calls[1][0], "DST"); self.assertEqual(calls[1][1][0], "push")
+        self.assertEqual(calls[2][0], "DST")
+        self.assertIn("android.intent.action.MEDIA_SCANNER_SCAN_FILE", calls[2][1])
+        self.assertEqual(calls[3][0], "SRC"); self.assertEqual(calls[3][1][0], "pull")
+        self.assertEqual(calls[4][0], "DST"); self.assertEqual(calls[4][1][:2], ("install", "-r"))
+        for d in created_tmp:
+            self.assertFalse(os.path.exists(d))
+
+        # apk'yı kurmadan push (install_apks=False)
+        calls.clear(); created_tmp.clear()
+        ok, total, errs = m.bridge_transfer(
+            "SRC", "DST", "/sdcard/Download", ["app.apk"], install_apks=False)
+        self.assertEqual((ok, total, errs), (1, 1, []))
+        self.assertEqual(calls[1][0], "DST"); self.assertEqual(calls[1][1][0], "push")
+        for d in created_tmp:
+            self.assertFalse(os.path.exists(d))
 
     def test_send_file(self):
         m = am.ADBManager(); calls = []
@@ -145,7 +232,8 @@ class T(unittest.TestCase):
         self.assertIsNone(u.pick_asset({"assets": []}))
         bat = u.build_update_script(r"C:\Temp\yeni.exe", r"C:\Uygulama Klasörü\AndroidYansit.exe",
                                     os.path.join(tempfile.mkdtemp(), "u.bat"))
-        txt = open(bat, encoding="utf-8").read()
+        with open(bat, encoding="utf-8") as f:
+            txt = f.read()
         self.assertIn('copy /y "C:\\Temp\\yeni.exe" "C:\\Uygulama Klasörü\\AndroidYansit.exe"', txt)
         self.assertIn('start "" "C:\\Uygulama Klasörü\\AndroidYansit.exe"', txt)
         self.assertFalse(u.apply_update("x"))  # exe değilken kendini değiştirmez

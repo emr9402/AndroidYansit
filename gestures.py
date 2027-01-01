@@ -30,14 +30,18 @@ def _user32():
     return ctypes.windll.user32 if am.IS_WIN else None
 
 
-def foreground_is_mirror():
+def foreground_title():
     u = _user32()
     if not u:
-        return False
+        return ""
     hwnd = u.GetForegroundWindow()
     buf = ctypes.create_unicode_buffer(256)
     u.GetWindowTextW(hwnd, buf, 256)
-    return buf.value == am.WINDOW_TITLE
+    return buf.value
+
+
+def foreground_is_mirror():
+    return foreground_title() == am.WINDOW_TITLE
 
 
 def key_down(vk):
@@ -45,12 +49,12 @@ def key_down(vk):
     return bool(u and u.GetAsyncKeyState(vk) & 0x8000)
 
 
-def toggle_fullscreen():
+def toggle_fullscreen(title=None):
     """scrcpy penceresini öne getirip Alt+F (scrcpy'nin tam ekran kısayolu) yollar."""
     u = _user32()
-    if not u:
+    if not u or not title:
         return False
-    hwnd = u.FindWindowW(None, am.WINDOW_TITLE)
+    hwnd = u.FindWindowW(None, title)
     if not hwnd:
         return False
     u.ShowWindow(hwnd, 9)  # SW_RESTORE
@@ -104,28 +108,29 @@ def wheel_to_finger(kind, delta):
 
 # -------------------------------------------------------------- dinleyiciler
 class InputHooks:
-    def __init__(self, mgr, get_serial, options, on_status=lambda m: None):
+    def __init__(self, mgr, options, on_status=lambda m: None):
         """options: {'smart_q': bool, 'swipe_mode': bool} döndüren callable."""
-        self.mgr, self.get_serial = mgr, get_serial
+        self.mgr = mgr
         self.options, self.say = options, on_status
-        self.typing = False
+        self.typing = {}
         self.acc = SwipeAccumulator()
         self._stop = threading.Event()
         self._q_down = False
         self._kb = self._ms = None
 
+    def _focused_serial(self):
+        return self.mgr.serial_for_title(foreground_title())
+
     def _run(self, fn, *a):
         threading.Thread(target=fn, args=a, daemon=True).start()
 
-    def _home(self):
-        s = self.get_serial()
-        if s:
-            self.mgr.keyevent(s, 3)
+    def _home(self, serial):
+        if serial:
+            self.mgr.keyevent(serial, 3)
 
-    def _drawer(self):
-        s = self.get_serial()
-        if s:
-            self.mgr.swipe(s, "up", app_drawer=True)
+    def _drawer(self, serial):
+        if serial:
+            self.mgr.swipe(serial, "up", app_drawer=True)
 
     # -- klavye --
     def _kb_filter(self, msg, data):
@@ -140,14 +145,15 @@ class InputHooks:
     def _kb_filter_inner(self, msg, data):
         if msg not in (WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP):
             return True
-        if not foreground_is_mirror():
+        s = self._focused_serial()
+        if not s:
             return True
         down = msg in (WM_KEYDOWN, WM_SYSKEYDOWN)
         vk = data.vkCode
         ctrl_alt = key_down(VK_CONTROL) and key_down(VK_MENU)
         if ctrl_alt and vk in (VK_H, VK_A):
             if down:
-                self._run(self._home if vk == VK_H else self._drawer)
+                self._run(self._home if vk == VK_H else self._drawer, s)
             self._kb.suppress_event()
         if vk == VK_Q and self.options().get("smart_q"):
             if not down and self._q_down:       # bastırdığımız Q'nun bırakılması
@@ -156,9 +162,9 @@ class InputHooks:
             plain = not (key_down(VK_SHIFT) or key_down(VK_CONTROL)
                          or key_down(VK_MENU) or key_down(VK_LWIN)
                          or key_down(VK_RWIN))
-            if down and plain and not self.typing:
+            if down and plain and not self.typing.get(s, False):
                 if not self._q_down:
-                    self._run(self._home)
+                    self._run(self._home, s)
                 self._q_down = True
                 self._kb.suppress_event()
         return True
@@ -175,7 +181,7 @@ class InputHooks:
     def _ms_filter_inner(self, msg, data):
         if msg not in (WM_MOUSEWHEEL, WM_MOUSEHWHEEL):
             return True
-        if not (self.options().get("swipe_mode") and foreground_is_mirror()):
+        if not (self.options().get("swipe_mode") and self._focused_serial()):
             return True
         delta = ctypes.c_short((data.mouseData >> 16) & 0xFFFF).value
         dx, dy = wheel_to_finger("h" if msg == WM_MOUSEHWHEEL else "v", delta)
@@ -190,15 +196,14 @@ class InputHooks:
             time.sleep(0.05)
             d = self.acc.pop()
             if d:
-                s = self.get_serial()
+                s = self._focused_serial()
                 if s:
                     self._run(self.mgr.swipe, s, d)
-            if (self.options().get("smart_q") and time.time() - last_poll > 0.5
-                    and self.mgr.scrcpy_running() and foreground_is_mirror()):
-                last_poll = time.time()
-                s = self.get_serial()
+            if self.options().get("smart_q") and time.time() - last_poll > 0.5:
+                s = self._focused_serial()
                 if s:
-                    self.typing = self.mgr.is_typing(s)
+                    last_poll = time.time()
+                    self.typing[s] = self.mgr.is_typing(s)
 
     def start(self):
         if not (HAS_PYNPUT and am.IS_WIN):

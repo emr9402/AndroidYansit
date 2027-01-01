@@ -7,6 +7,7 @@ import shutil
 import shlex
 import subprocess
 import sys
+import tempfile
 import time
 from urllib.parse import quote
 import zipfile
@@ -205,14 +206,26 @@ def device_label(model, characteristics=""):
     return f"{model} · {kind} (USB)"
 
 
+def parse_ls_output(out):
+    """`adb shell ls -1p <dir>` çıktısından yalnızca dosya adlarını döndürür."""
+    files = []
+    for line in (out or "").splitlines():
+        name = line.strip()
+        if not name or name.endswith("/") or name.startswith("ls:"):
+            continue
+        files.append(name)
+    return files
+
+
 # ------------------------------------------------------------- yönetici
 class ADBManager:
     def __init__(self):
-        self.scrcpy_proc = None
-        self.serial = None
-        self._ime_changed = False
-        self._size_cache = (0, None, None)
+        self.scrcpy_procs = {}
+        self.window_titles = {}
+        self._ime_changed = set()
+        self._size_cache = {}
         self._names = {}
+        self._models = {}
 
     @property
     def adb(self):
@@ -262,23 +275,45 @@ class ADBManager:
         if not model or "error" in model.lower():
             m = re.search(r"model:(\S+)", devices_line)
             model = m.group(1).replace("_", " ") if m else "Android"
+        self._models[serial] = model
         _, chars = self.run_adb("shell", "getprop", "ro.build.characteristics",
                                 serial=serial, timeout=5)
         name = device_label(model, chars)
         self._names[serial] = name
         return name
 
+    def device_model(self, serial):
+        return self._models.get(serial) or serial
+
+    def window_title(self, serial):
+        """Model adını pencere başlığı yapar; aynı modelde 2 cihaz varsa seri sonunu ekler."""
+        if serial in self.window_titles and self.scrcpy_running(serial):
+            return self.window_titles[serial]
+        base = self.device_model(serial)
+        in_use = {
+            t for s, t in self.window_titles.items()
+            if s != serial and self.scrcpy_running(s)
+        }
+        return f"{base} ({serial[-4:]})" if base in in_use else base
+
+    def serial_for_title(self, title):
+        if not title:
+            return None
+        for serial, t in list(self.window_titles.items()):
+            if t == title and self.scrcpy_running(serial):
+                return serial
+        return None
+
     # ---- scrcpy ----
-    def build_scrcpy_cmd(self, serial, usb_count=1, extra=None, hw_keyboard=True,
+    def build_scrcpy_cmd(self, serial, extra=None, hw_keyboard=True,
                          uhid_mouse=False, fullscreen=False, max_size=0,
-                         window=None, game=False):
+                         window=None, game=False, title=None):
         if game:  # Oyun Modu: fare/klavye UHID zorunlu
             hw_keyboard = uhid_mouse = True
             extra = list(extra or []) + GAME_FLAGS
-        cmd = [self.scrcpy]
-        cmd += ["-d"] if usb_count <= 1 else ["-s", serial]
-        cmd += ["--window-title", WINDOW_TITLE,
-                "--push-target=/sdcard/Download/"]
+        cmd = [self.scrcpy, "-s", serial,
+               "--window-title", title or self.device_model(serial),
+               "--push-target=/sdcard/Download/"]
         if hw_keyboard:
             cmd.append("--keyboard=uhid")
         if uhid_mouse:
@@ -296,49 +331,68 @@ class ADBManager:
                 out.append(a)
         return out
 
-    def start_scrcpy(self, serial, usb_count=1, extra=None, hw_keyboard=True,
+    def start_scrcpy(self, serial, extra=None, hw_keyboard=True,
                      uhid_mouse=False, fullscreen=False, max_size=0,
                      monitor=None, game=False):
         """monitor: (genişlik, yükseklik) px - yatay cihazlarda pencereyi sığdırır."""
-        self.stop_scrcpy()
-        self.serial = serial
+        if self.scrcpy_running(serial):
+            self.stop_scrcpy(serial)
         hw_keyboard = hw_keyboard or game
         if hw_keyboard:
             # Sanal klavye, fiziksel klavye varken açılmasın
             self.run_adb("shell", "settings", "put", "secure",
                          "show_ime_with_hard_keyboard", "0", serial=serial)
-            self._ime_changed = True
+            self._ime_changed.add(serial)
         window = None
         if monitor and not fullscreen:
-            self._size_cache = (0, None, None)
+            self._size_cache.pop(serial, None)
             dw, dh = self.screen_info(serial)
             if dw > dh:  # yatay başlayan tablet/telefon
                 window = fit_window(dw, dh, *monitor)
-        cmd = self.build_scrcpy_cmd(serial, usb_count, extra, hw_keyboard,
-                                    uhid_mouse, fullscreen, max_size, window, game)
-        self.scrcpy_proc = subprocess.Popen(
+        title = self.window_title(serial)
+        cmd = self.build_scrcpy_cmd(serial, extra, hw_keyboard,
+                                    uhid_mouse, fullscreen, max_size, window,
+                                    game, title=title)
+        self.window_titles[serial] = title
+        self.scrcpy_procs[serial] = subprocess.Popen(
             cmd, creationflags=CREATE_NO_WINDOW,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         return cmd
 
-    def scrcpy_running(self):
-        return bool(self.scrcpy_proc and self.scrcpy_proc.poll() is None)
+    def scrcpy_running(self, serial=None):
+        if serial is not None:
+            p = self.scrcpy_procs.get(serial)
+            if p and p.poll() is None:
+                return True
+            if serial in self.scrcpy_procs:
+                self.scrcpy_procs.pop(serial, None)
+                self.window_titles.pop(serial, None)
+            return False
+        return bool(self.running_serials())
 
-    def stop_scrcpy(self):
-        p = self.scrcpy_proc
+    def running_serials(self):
+        return [s for s in list(self.scrcpy_procs) if self.scrcpy_running(s)]
+
+    def stop_scrcpy(self, serial=None):
+        if serial is None:
+            targets = list(set(self.scrcpy_procs) | set(self._ime_changed))
+            for s in targets:
+                self.stop_scrcpy(s)
+            return
+        p = self.scrcpy_procs.pop(serial, None)
+        self.window_titles.pop(serial, None)
         if p and p.poll() is None:
             p.terminate()
             try:
                 p.wait(3)
             except subprocess.TimeoutExpired:
                 p.kill()
-        self.scrcpy_proc = None
-        if self._ime_changed and self.serial:
+        if serial in self._ime_changed:
             # Ayarı eski haline getir
             self.run_adb("shell", "settings", "put", "secure",
                          "show_ime_with_hard_keyboard", "1",
-                         serial=self.serial, timeout=8)
-        self._ime_changed = False
+                         serial=serial, timeout=8)
+            self._ime_changed.discard(serial)
 
     def safe_shutdown(self):
         self.stop_scrcpy()
@@ -367,9 +421,9 @@ class ADBManager:
 
     def screen_info(self, serial, fresh=False):
         """(w, h) - ANLIK yöne göre (yatay ise genişlik>yükseklik). 2 sn önbellekli."""
-        t, ser, val = self._size_cache
-        if not fresh and val and ser == serial and time.time() - t < 2:
-            return val
+        cached = self._size_cache.get(serial)
+        if not fresh and cached and time.time() - cached[0] < 2:
+            return cached[1]
         _, out = self.run_adb("shell", "wm", "size", serial=serial, timeout=5)
         size = parse_wm_size(out) or (1080, 2340)
         _, o2 = self.run_adb("shell", "dumpsys", "input", serial=serial, timeout=5)
@@ -379,7 +433,7 @@ class ADBManager:
                                  serial=serial, timeout=5)
             rot = parse_rotation(o3)
         val = effective_size(size[0], size[1], rot)
-        self._size_cache = (time.time(), serial, val)
+        self._size_cache[serial] = (time.time(), val)
         return val
 
     def swipe(self, serial, direction, app_drawer=False, duration=200,
@@ -389,13 +443,13 @@ class ADBManager:
         return self.run_adb("shell", "input", "swipe", str(x1), str(y1),
                             str(x2), str(y2), str(duration), serial=serial)
 
-    def send_file(self, serial, path):
-        """.apk ise kurar, değilse /sdcard/Download/'a gönderip galeriye tarat.
-        (başarılı mı, mesaj) döner."""
+    def send_file(self, serial, path, install_apks=True):
+        """.apk ise (install_apks True iken) kurar, değilse /sdcard/Download/'a gönderip
+        galeriye tarat. (başarılı mı, mesaj) döner."""
         name = os.path.basename(path)
         if not os.path.exists(path):
             return False, f"Dosya bulunamadı: {name}"
-        if path.lower().endswith(".apk"):
+        if install_apks and path.lower().endswith(".apk"):
             code, out = self.install_apk(serial, path)
             return code == 0 and "Success" in out, \
                 f"{name}: " + (out.splitlines()[-1] if out else "bitti")
@@ -405,6 +459,52 @@ class ADBManager:
             return False, f"{name}: gönderilemedi ({out.splitlines()[-1] if out else ''})"
         self.run_adb("shell", *media_scan_cmd(name), serial=serial, timeout=15)
         return True, f"{name}: İndirilenler'e gönderildi."
+
+    def list_remote_files(self, serial, remote_dir=DOWNLOAD_DIR):
+        """Uzak klasördeki dosyaların adlarını döndürür."""
+        d = (remote_dir or DOWNLOAD_DIR).rstrip("/") + "/"
+        code, out = self.run_adb("shell", "ls", "-1p", shlex.quote(d),
+                                 serial=serial, timeout=15)
+        if code != 0:
+            return []
+        return parse_ls_output(out)
+
+    def bridge_transfer(self, src_serial, dst_serial, remote_dir, filenames,
+                        install_apks=True, progress=lambda msg: None):
+        """Kaynak cihazdan geçici klasöre pull -> hedef cihaza push/install -> temp sil.
+        (başarılı_sayı, toplam, hata_listesi) döner."""
+        total = len(filenames)
+        if not src_serial or not dst_serial:
+            return 0, total, ["Kaynak ve hedef cihaz seçilmelidir."]
+        if src_serial == dst_serial:
+            return 0, total, ["Kaynak ve hedef cihaz aynı olamaz."]
+        d = (remote_dir or DOWNLOAD_DIR).rstrip("/") + "/"
+        ok_count = 0
+        errors = []
+        for i, name in enumerate(filenames, 1):
+            tmp_dir = tempfile.mkdtemp(prefix="androidyansit_bridge_")
+            try:
+                progress(f"[{i}/{total}] Çekiliyor: {name}")
+                local_path = os.path.join(tmp_dir, name)
+                code, out = self.run_adb("pull", d + name, local_path,
+                                         serial=src_serial, timeout=1800)
+                if code != 0 or not os.path.exists(local_path):
+                    detail = out.splitlines()[-1] if out else "pull başarısız"
+                    errors.append(f"{name}: çekilemedi ({detail})")
+                    continue
+                verb = "Kuruluyor" if (install_apks and name.lower().endswith(".apk")) else "Gönderiliyor"
+                progress(f"[{i}/{total}] {verb}: {name}")
+                ok, msg = self.send_file(dst_serial, local_path,
+                                         install_apks=install_apks)
+                if ok:
+                    ok_count += 1
+                else:
+                    errors.append(msg)
+            except Exception as e:
+                errors.append(f"{name}: hata ({e})")
+            finally:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+        return ok_count, total, errors
 
     def install_apk(self, serial, path):
         return self.run_adb("install", "-r", path, serial=serial, timeout=300)
